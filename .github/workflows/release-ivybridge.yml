@@ -58,8 +58,30 @@ jobs:
             echo "Patch file not in tree; skipping self-check."
           fi
 
-      - name: Install LLVM
-        run: choco install llvm -y --no-progress --version 20.1.6
+      - name: Locate preinstalled LLVM (optional, objdump self-check only)
+        shell: pwsh
+        run: |
+          # Upstream build only needs llvm-profdata, which ships with the rustup
+          # llvm-tools component. The standalone LLVM is used solely by the final,
+          # non-blocking llvm-objdump self-check, so reuse the runner's preinstalled
+          # LLVM instead of forcing a Chocolatey downgrade (20.1.6 -> 20.1.8 errors).
+          $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
+          if ($objdump) {
+            Write-Host "llvm-objdump already on PATH: $($objdump.Source)"
+          } else {
+            $candidates = @(
+              (Join-Path $env:ChocolateyInstall 'lib\llvm\build\bin'),
+              (Join-Path ${env:ProgramFiles} 'LLVM\bin')
+            )
+            $found = $candidates | Where-Object { Test-Path (Join-Path $_ 'llvm-objdump.exe') } | Select-Object -First 1
+            if ($found) {
+              $found | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+              Write-Host "Using preinstalled LLVM at: $found"
+            } else {
+              Write-Host '::warning::No standalone LLVM found; objdump self-check will be skipped. Build is unaffected.'
+            }
+          }
+          llvm-objdump --version 2>$null | Select-Object -First 1 || Write-Host 'llvm-objdump unavailable (non-blocking).'
 
       - name: Add MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
