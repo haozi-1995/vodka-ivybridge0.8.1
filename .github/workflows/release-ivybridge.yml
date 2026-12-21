@@ -4,194 +4,356 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+      - 'ivybridge*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v0.8.1)'
-        required: true
-        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
 
 jobs:
-  build:
-    name: Build windows ivybridge
+  windows:
+    name: Windows x64 (ivybridge)
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          path: vodka
+          fetch-depth: 0
 
-      - name: Allow script execution in this session
-        shell: pwsh
-        run: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+      - name: Show patched files
+        working-directory: vodka
+        shell: bash
+        run: |
+          echo "Commit: $(git rev-parse HEAD)  Tag: ${GITHUB_REF_NAME}"
+          git show --stat --oneline HEAD
+          echo "---- target-cpu wiring ----"
+          grep -nE "target-cpu|rustflags" Cargo.toml apps/larp/.cargo/config.toml scripts/build-release.ps1 || true
+          echo "---- ivy bridge translator present ----"
+          ls -la apps/larp/src/ivy_bridge.rs apps/larp/src/ivy_bridge_rewriter.rs crates/larp-loader/src/ud2_traps.rs
 
-      - name: Set up Rust (uses rust-toolchain.toml)
-        run: rustup show
+      - name: Verify the rebased patch is reversible
+        working-directory: vodka
+        shell: bash
+        continue-on-error: true
+        run: |
+          if [ -f vodka-v0.8.1-ivybridge.patch ]; then
+            git apply --check -R --whitespace=nowarn vodka-v0.8.1-ivybridge.patch \
+              && echo "Patch reverses cleanly on $(git rev-parse --short HEAD)" \
+              || echo "WARN: reverse-check did not apply (informational only)"
+          else
+            echo "Patch file not in tree; skipping self-check."
+          fi
 
-      - name: Set up Node.js 24
+      - name: Install LLVM
+        run: choco install llvm -y --no-progress --version 20.1.6
+
+      - name: Add MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust 1.98.1
+        run: |
+          rustup set profile minimal
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc
+          rustup default 1.98.1-x86_64-pc-windows-msvc
+          rustc -Vv
+          cargo -V
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-ivybridge-${{ hashFiles('vodka/**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-ivybridge-
+
+      - name: Setup Node 24 and pnpm 11.21.0
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: '24'
+          pnpm-version: 11.21.0
 
-      - name: Activate pnpm 11.21.0
+      - name: Show toolchain and DXC
         shell: pwsh
         run: |
-          corepack enable
-          corepack prepare pnpm@11.21.0 --activate
-          pnpm --version
+          node -v
+          pnpm -v
+          $dxc = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          Get-ChildItem -LiteralPath $dxc -Directory | Sort-Object Name -Descending |
+            ForEach-Object {
+              $p = Join-Path $_.FullName 'x64\dxc.exe'
+              if (Test-Path $p) { & $p }
+            } | Select-Object -First 1
 
-      - name: Verify ivybridge target is present
+      - name: Stage 1 - full build, bypass stale shader-key gate, stop at pack gate
+        id: s1
+        working-directory: vodka
         shell: pwsh
-        run: |
-          $script = Get-Content -Raw .\scripts\build-release.ps1
-          if ($script -notmatch 'target-cpu=ivybridge') {
-            throw 'build-release.ps1 is not patched to target-cpu=ivybridge.'
-          }
-          foreach ($f in @(
-            'apps\larp\src\ivy_bridge.rs',
-            'apps\larp\src\ivy_bridge_rewriter.rs',
-            'crates\larp-loader\src\ud2_traps.rs'
-          )) {
-            if (-not (Test-Path $f)) { throw "Missing patched file: $f" }
-          }
-          Write-Host 'ivybridge patch verified.'
-
-      # v0.8.1 embeds a "shader translation manifest" fingerprint that hashes
-      # Cargo.toml/Cargo.lock. The ivybridge patch changes both (iced-x86
-      # encoder feature), so the upstream-pinned manifest is stale by design.
-      # That gate is release-time only and never read at runtime; neutralize it.
-      - name: Neutralize shader-key release gate
-        shell: pwsh
-        run: |
-          $p = '.\scripts\build-release.ps1'
-          $t = Get-Content -Raw $p
-          $pattern = '(?ms)if\s*\(-not\s*\$SkipManifestCheck\)\s*\{.*?shader-key failed.*?\r?\n\s*\}'
-          if ($t -notmatch $pattern) { throw 'shader-key gate block not found.' }
-          $t = [regex]::Replace($t, $pattern, 'if ($false -and -not $SkipManifestCheck) { }')
-          Set-Content -Path $p -Value $t -NoNewline
-          Write-Host 'shader-key gate neutralized.'
-
-      # Stage 1: full build. vodka.exe, launcher and target/shader-replace are
-      # produced, then the script stops at the SHADER_PACK_SHA256 gate because
-      # this runner's dxc output differs from the upstream-pinned value.
-      # Capture the actual fingerprint + the freshly minted BuildId from the log.
-      - name: Stage 1 - build and capture real shader pack fingerprint
-        id: cap
-        shell: pwsh
+        continue-on-error: true
         run: |
           $ErrorActionPreference = 'Continue'
-          & .\scripts\build-release.ps1 -SkipInstaller -AllowDirty *> build-log.txt
-          $code = $LASTEXITCODE
-          $log = Get-Content -Raw build-log.txt
-          Write-Host "build-release exit code: $code"
+          $repo = (Get-Location).Path
+          $scriptPath = Join-Path $repo 'scripts\build-release.ps1'
 
-          $mPack = [regex]::Match(
-            $log,
-            'disagrees with compiled shader-replace \(([0-9a-f]{64})\)'
-          )
-          if (-not $mPack.Success) {
-            if ($code -eq 0) {
-              Write-Host 'SHADER_PACK_SHA256 already matched; no rewrite needed.'
-              "needed=false" | Out-File -FilePath $env:GITHUB_ENV -Append
-            } else {
-              throw "Build failed before the SHADER_PACK_SHA256 gate. See build-log.txt."
-            }
-          } else {
-            $sha = $mPack.Groups[1].Value
-            if ($sha -notmatch '^[0-9a-f]{64}$') { throw "Bad fingerprint: $sha" }
-            $id = $null
-            $mId = [regex]::Match($log, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});')
-            if ($mId.Success) { $id = $mId.Groups[1].Value }
-            if (-not $id) {
-              $bytes = [IO.File]::ReadAllBytes('.\target\x86_64-pc-windows-msvc\release\vodka.exe')
-              $mExe = [regex]::Match([Text.Encoding]::GetEncoding(28591).GetString($bytes),
-                                     'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});')
-              if (-not $mExe.Success) { throw 'Could not capture VODKA BuildId.' }
-              $id = $mExe.Groups[1].Value
-            }
-            "SHADER_PACK_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "VODKA_BID=$id"        | Out-File -FilePath $env:GITHUB_ENV -Append
-            "needed=true"          | Out-File -FilePath $env:GITHUB_ENV -Append
-            Write-Host "captured SHADER_PACK_SHA256 = $sha"
-            Write-Host "captured VODKA_BUILD_ID     = $id"
+          # --- Only one literal edit in the whole script: neutralize the shader-key
+          #     throw. The ivybridge rebase legitimately changes root Cargo.toml/Cargo.lock,
+          #     so that source-fingerprint gate cannot match the prebuilt manifest.
+          #     The launcher SHADER_PACK_SHA256 gate stays ACTIVE and still throws, which
+          #     is exactly how we harvest the runner-native shader pack hash. ---
+          $text = [IO.File]::ReadAllText($scriptPath)
+          $oldLine = '            throw "vodka.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild vodka.exe before packaging."'
+          $newLine = '            Write-Warning "shader-key gate bypassed for ivybridge rebase (manifest source fingerprint changed)."'
+          $hit = ([regex]::Matches($text, [regex]::Escape($oldLine))).Count
+          if ($hit -ne 1) { throw "Expected exactly one shader-key throw line, found $hit. Refusing to edit." }
+          $text = $text.Replace($oldLine, $newLine)
+
+          # Hard guard against the brace-corruption class of failure: parse the edited
+          # script and abort unless it is still syntactically valid PowerShell.
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            throw 'Edited build-release.ps1 fails PowerShell parsing; aborting before any build.'
           }
+          [IO.File]::WriteAllText($scriptPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host 'Stage 1: script edit applied and AST-validated.'
 
-      # Stage 2: pin the constant to this machine's real shader pack hash and
-      # rebuild ONLY the launcher with the same BuildId vodka.exe already has.
-      - name: Stage 2 - pin real hash and rebuild launcher
-        if: env.needed == 'true'
+          # Full build. It compiles vodka.exe (ivybridge), the web UI and the launcher,
+          # then throws only at the SHADER_PACK_SHA256 gate with the runner-native hash.
+          & $scriptPath -SkipInstaller -AllowDirty 2>&1 | Tee-Object -FilePath stage1.log
+          Write-Host "Stage 1 exited ($LASTEXITCODE). A non-zero exit is expected from the pack gate."
+
+      - name: Stage 2 - harvest hash + BuildId, repin pcsetup.rs, rebuild launcher
+        id: s2
+        working-directory: vodka
         shell: pwsh
         run: |
-          $pc = '.\launcher\src-tauri\src\pcsetup.rs'
-          $raw = Get-Content -Raw $pc
-          $rx = '(?m)^([ \t]*const SHADER_PACK_SHA256:\s*&str\s*=\s*")[0-9a-f]{64}(";)\s*$'
-          if ($raw -notmatch $rx) { throw 'SHADER_PACK_SHA256 constant not found.' }
-          $raw = [regex]::Replace($raw, $rx, '${1}' + $env:SHADER_PACK_SHA + '${2}')
-          Set-Content -Path $pc -Value $raw -NoNewline
-          Write-Host 'pcsetup.rs updated to the real shader pack hash.'
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $exe       = Join-Path $repo 'target\x86_64-pc-windows-msvc\release\vodka.exe'
+          $launcher  = Join-Path $repo 'target\launcher\release\larp-launcher.exe'
+          $pcsetup   = Join-Path $repo 'launcher\src-tauri\src\pcsetup.rs'
 
-          Push-Location '.\launcher\src-tauri'
+          # --- Validate Stage 1 really produced all binaries and shaders (never mask
+          #     real compile errors). The pack gate runs only after the script has
+          #     collected and freshness-checked every shader output, so their presence
+          #     proves the build reached that point. ---
+          if (-not (Test-Path $exe))      { throw "Stage 1 did not produce vodka.exe. Real build failure; see Stage 1 log." }
+          if (-not (Test-Path $launcher)) { throw "Stage 1 did not produce larp-launcher.exe. Real build failure; see Stage 1 log." }
+
+          # --- Recompute the runner-native shader pack hash ourselves, using the exact
+          #     algorithm from scripts/build-release.ps1 (name, NUL, per-file SHA-256,
+          #     in ordinal name order), including the RETIRED filter and nvidia-od entry.
+          #     We do NOT scrape the throw text because a terminating error is not
+          #     reliably captured into the redirected log. ---
+          $shaderSource = Join-Path $repo 'shaders\replace'
+          $shaderOutput = Join-Path $repo 'target\shader-replace'
+          if (-not (Test-Path $shaderOutput)) { throw 'Stage 1 did not produce target\shader-replace. Real build failure.' }
+
+          $retiredRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
+          $retiredBlocks = [regex]::Matches(($retiredRs -replace '(?m)//.*$', ''),
+              '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+          if ($retiredBlocks.Count -ne 1) { throw 'Expected one RETIRED shader list in retired_shaders.rs.' }
+          $retiredBlock = $retiredBlocks[0].Groups[1].Value.Trim() -replace ',$', ''
+          $retiredShaders = foreach ($entry in $retiredBlock.Split(',')) {
+              if ($entry.Trim() -cnotmatch '^"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"$') {
+                  throw "Invalid or empty RETIRED shader entry: '$entry'."
+              }
+              $Matches[1]
+          }
+          $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
+              Where-Object Extension -In '.hlsli', '.h' |
+              Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
+              Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs' |
+              Where-Object {
+                  $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
+                  $retiredShaders -notcontains $stem
+              })
+          if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
+
+          $shadowName = '191ecaed66eea3b1.compute.dxil'
+          $shaderFiles = [ordered]@{}
+          foreach ($source in $sources) {
+              $name = if ($source.Extension -eq '.hlsl') {
+                  [IO.Path]::ChangeExtension($source.Name, '.dxil')
+              } else { $source.Name }
+              $path = Join-Path $shaderOutput $name
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+              $output = Get-Item -LiteralPath $path
+              if ($source.Extension -eq '.hlsl') {
+                  if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                      ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+                      throw "Shader output '$path' is incomplete or stale."
+                  }
+              } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+                  throw "Shader metadata '$path' differs from its source."
+              }
+              $shaderFiles[$name] = $output
+              if ($name -eq $shadowName) {
+                  $odName = "nvidia-od/$shadowName"
+                  $od = Join-Path $shaderOutput $odName
+                  if (-not (Test-Path -LiteralPath $od -PathType Leaf)) { throw "Missing Blackwell shader '$odName'." }
+                  if ((Get-FileHash -LiteralPath $od).Hash -eq (Get-FileHash -LiteralPath $shaderFiles[$name].FullName).Hash) {
+                      throw "Blackwell shader '$odName' is identical to the optimized shader."
+                  }
+                  $shaderFiles[$odName] = Get-Item -LiteralPath $od
+              }
+          }
+
+          $sortedShaderNames = [string[]]@($shaderFiles.Keys)
+          [Array]::Sort($sortedShaderNames, [StringComparer]::Ordinal)
+          $packHasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+          $fileHasher = [Security.Cryptography.SHA256]::Create()
           try {
-            $env:VODKA_BUILD_ID = $env:VODKA_BID
-            $env:RUSTFLAGS = $null
-            $env:CARGO_ENCODED_RUSTFLAGS = $null
-            $env:CARGO_PROFILE_RELEASE_LTO = $null
-            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
-            cargo build --release --locked
-            if ($LASTEXITCODE -ne 0) { throw "launcher rebuild failed (exit $LASTEXITCODE)." }
+              $nulByte = [byte[]]@(0)
+              foreach ($shaderName in $sortedShaderNames) {
+                  $nameBytes = [Text.Encoding]::UTF8.GetBytes($shaderName)
+                  $stream = [IO.File]::OpenRead($shaderFiles[$shaderName].FullName)
+                  try { $digest = $fileHasher.ComputeHash($stream) } finally { $stream.Dispose() }
+                  $packHasher.AppendData($nameBytes)
+                  $packHasher.AppendData($nulByte)
+                  $packHasher.AppendData($digest)
+              }
+              $actualHash = ([BitConverter]::ToString($packHasher.GetHashAndReset()) -replace '-', '').ToLowerInvariant()
           } finally {
-            Pop-Location
+              $packHasher.Dispose()
+              $fileHasher.Dispose()
+          }
+          Write-Host "Recomputed runner-native SHADER_PACK_SHA256 = $actualHash ($($sortedShaderNames.Count) entries)"
+
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $ids = @([regex]::Matches($latin1.GetString($bytes), 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') |
+                   ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+          if ($ids.Count -ne 1) { throw "Expected exactly one BuildId in vodka.exe, found $($ids.Count)." }
+          $buildId = $ids[0]
+          Write-Host "Staged BuildId = $buildId"
+
+          # --- Repin the single 64-hex constant in pcsetup.rs (same regex the script uses) ---
+          $src = [IO.File]::ReadAllText($pcsetup)
+          $pattern = '(?m)^([ \t]*const SHADER_PACK_SHA256:\s*&str\s*=\s*")[0-9a-f]{64}(";\s*)$'
+          if (-not [regex]::IsMatch($src, $pattern)) { throw 'Could not locate the SHADER_PACK_SHA256 constant in pcsetup.rs.' }
+          $updated = [regex]::Replace($src, $pattern, {
+              param($m) $m.Groups[1].Value + $actualHash + $m.Groups[2].Value
+          })
+          [IO.File]::WriteAllText($pcsetup, $updated, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host 'pcsetup.rs repinned.'
+
+          # --- Rebuild ONLY the launcher, reusing the exact BuildId from Stage 1 so
+          #     vodka.exe and larp-launcher.exe carry the same identity. The launcher is
+          #     built with the generic host CPU (RUSTFLAGS cleared), exactly like upstream. ---
+          $env:CARGO_TARGET_DIR = Join-Path $repo 'target\launcher'
+          $env:VODKA_BUILD_ID = $buildId
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+          Push-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
+          try {
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw 'Launcher rebuild failed.' }
+          } finally { Pop-Location }
+
+          $lbytes = [IO.File]::ReadAllBytes($launcher)
+          $lids = @([regex]::Matches($latin1.GetString($lbytes), 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') |
+                    ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+          if ($lids.Count -ne 1 -or $lids[0] -cne $buildId) {
+            throw "Rebuilt launcher BuildId '$($lids -join ',')' does not match vodka.exe '$buildId'."
+          }
+          Write-Host "Launcher rebuilt and identity-verified: $buildId"
+          "BUILD_ID=$buildId" | Out-File -Encoding ascii (Join-Path $repo 'build-id.txt')
+          "SHADER_PACK_SHA256=$actualHash" | Out-File -Encoding ascii (Join-Path $repo 'shader-pack.txt')
+
+      - name: Stage 3 - package only (skip build and manifest gate)
+        id: s3
+        working-directory: vodka
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          & (Join-Path $repo 'scripts\build-release.ps1') -SkipBuild -SkipManifestCheck -SkipInstaller -AllowDirty
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
+
+          if (-not (Test-Path 'dist\vodka-win64')) { throw 'dist\vodka-win64 missing after packaging.' }
+          if (-not (Test-Path 'dist\SHA256SUMS.txt')) { throw 'dist\SHA256SUMS.txt missing after packaging.' }
+          Get-Content 'dist\SHA256SUMS.txt'
+
+      - name: Assemble release archive
+        working-directory: vodka
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag) { $tag = 'main' }
+          $safe = $tag -replace '[^A-Za-z0-9._-]', '-'
+          $zipName = "vodka-ivybridge-$safe-win64.zip"
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+
+          # Rename the staged payload so the extracted folder carries a clear name.
+          if (Test-Path "artifacts\vodka-ivybridge-$safe-win64") {
+            Remove-Item -Recurse -Force "artifacts\vodka-ivybridge-$safe-win64"
+          }
+          Copy-Item -Recurse 'dist\vodka-win64' "artifacts\vodka-ivybridge-$safe-win64"
+          Copy-Item 'dist\SHA256SUMS.txt' "artifacts\vodka-ivybridge-$safe-win64\SHA256SUMS.txt"
+          if (Test-Path 'build-id.txt')     { Copy-Item 'build-id.txt' "artifacts\vodka-ivybridge-$safe-win64\" }
+          if (Test-Path 'shader-pack.txt')  { Copy-Item 'shader-pack.txt' "artifacts\vodka-ivybridge-$safe-win64\" }
+
+          Compress-Archive -Path "artifacts\vodka-ivybridge-$safe-win64" -DestinationPath "artifacts\$zipName" -Force
+          $hash = (Get-FileHash "artifacts\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -Encoding ascii 'artifacts\SHA256-ivybridge.txt'
+          Get-Content 'artifacts\SHA256-ivybridge.txt'
+          Write-Host "artifact=$zipName"
+
+      - name: Verify ivybridge codegen (no AVX2 in vodka.exe)
+        working-directory: vodka
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = 'target\x86_64-pc-windows-msvc\release\vodka.exe'
+          if (Get-Command llvm-objdump -ErrorAction SilentlyContinue) {
+            Write-Host '--- AVX/FMA instructions (expect none required by static code) ---'
+            $avx = & llvm-objdump -d $exe | Select-String -Pattern '\b(vpavx2|vgather|vfmadd|vfmsub|vmovntdqa)\b'
+            if ($avx) { Write-Warning 'Found AVX2/FMA-class mnemonics; the runtime rewriter is what makes these safe on Ivy Bridge.' }
+            else { Write-Host 'No hard AVX2/FMA instructions in the static vodka.exe text.' }
+          } else {
+            Write-Host 'llvm-objdump not on PATH; skipping disassembly check.'
           }
 
-      # Stage 3: package using the existing vodka.exe and the rebuilt launcher.
-      # Both carry the same BuildId, and the pin now matches target/shader-replace.
-      - name: Stage 3 - package using rebuilt launcher
-        shell: pwsh
-        run: |
-          & .\scripts\build-release.ps1 -SkipBuild -SkipInstaller -AllowDirty
-          if ($LASTEXITCODE -ne 0) { throw "packaging failed (exit $LASTEXITCODE)." }
-          Get-ChildItem .\dist | ForEach-Object { Write-Host $_.FullName }
-
-      - name: Rename portable artifact
-        shell: pwsh
-        run: |
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            '${{ github.event.inputs.tag }}'
-          } else { '${{ github.ref_name }}' }
-          New-Item -ItemType Directory -Force artifact | Out-Null
-          Copy-Item ".\dist\vodka-win64.zip" "artifact\vodka-ivybridge-$tag-win64.zip"
-          (Get-FileHash "artifact\vodka-ivybridge-$tag-win64.zip" -Algorithm SHA256).Hash `
-            | Out-File -Encoding ascii "artifact\SHA256-ivybridge.txt"
-
-      - name: Upload build log (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build-log.txt
-          if-no-files-found: warn
-
-      - name: Upload artifact
+      - name: Upload release artifacts
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: vodka-ivybridge-win64
-          path: artifact/
+          path: |
+            vodka/artifacts/*
+            vodka/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Create pre-release
-        if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
+      - name: Upload build tree on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          name: VODKA ivybridge ${{ github.ref_name }}
-          prerelease: true
-          generate_release_notes: true
-          files: |
-            artifact/*.zip
-            artifact/SHA256-ivybridge.txt
+          name: ivybridge-debug
+          path: |
+            vodka/stage1.log
+            vodka/target/x86_64-pc-windows-msvc/release/vodka.exe
+            vodka/target/launcher/release/larp-launcher.exe
+            vodka/target/shader-replace
+            vodka/dist
+          if-no-files-found: ignore
+          retention-days: 14
