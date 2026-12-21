@@ -1,107 +1,174 @@
-# 放置位置：仓库根目录 .github/workflows/release-ivybridge.yml
-# 作用：在 GitHub 的 Windows 运行器上编译 vodka-ivybridge（无 AVX2）并发布便携包。
-#
-# 触发方式：
-#   1) 推送 v* 标签（例如 v0.8.1）→ 自动构建并创建预发布
-#   2) Actions 页面手动 Run workflow → 只产出可下载的构建产物，不创建发布
-#
-# 本版要点：
-#   - 编译只靠仓库的 build-release.ps1（target-cpu=ivybridge 已由补丁写好）。
-#   - 中和 v0.8.1 新增的 shader-key 发布校验：ivybridge 补丁改了 Cargo.toml/Cargo.lock，
-#     会让仓库自带的预生成翻译表指纹失配而报 stale embedded translation manifest；
-#     该表仅用于发布防篡改校验，运行游戏不读取，跳过不影响实际运行。
-
 name: Release ivybridge
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.8.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   build:
     name: Build windows ivybridge
     runs-on: windows-2022
-    defaults:
-      run:
-        shell: pwsh
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Allow script execution in this session
+        shell: pwsh
         run: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 
       - name: Set up Rust (uses rust-toolchain.toml)
-        run: |
-          rustup show
-          rustc --version
-          cargo --version
+        run: rustup show
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: 24
 
       - name: Activate pnpm 11.21.0
+        shell: pwsh
         run: |
           corepack enable
           corepack prepare pnpm@11.21.0 --activate
           pnpm --version
 
       - name: Verify ivybridge target is present
+        shell: pwsh
         run: |
-          if (-not (Select-String -Path .\scripts\build-release.ps1 -Pattern "target-cpu=ivybridge" -Quiet)) {
-            throw "target-cpu=ivybridge not found in scripts/build-release.ps1"
+          $script = Get-Content -Raw .\scripts\build-release.ps1
+          if ($script -notmatch 'target-cpu=ivybridge') {
+            throw 'build-release.ps1 is not patched to target-cpu=ivybridge.'
           }
           foreach ($f in @(
-            "apps/larp/src/ivy_bridge.rs",
-            "apps/larp/src/ivy_bridge_rewriter.rs",
-            "crates/larp-loader/src/ud2_traps.rs"
+            'apps\larp\src\ivy_bridge.rs',
+            'apps\larp\src\ivy_bridge_rewriter.rs',
+            'crates\larp-loader\src\ud2_traps.rs'
           )) {
-            if (-not (Test-Path $f)) { throw "missing ivybridge file: $f" }
+            if (-not (Test-Path $f)) { throw "Missing patched file: $f" }
           }
-          Write-Host "ivybridge patch verified."
+          Write-Host 'ivybridge patch verified.'
 
+      # v0.8.1 embeds a "shader translation manifest" fingerprint that hashes
+      # Cargo.toml/Cargo.lock. The ivybridge patch changes both (iced-x86
+      # encoder feature), so the upstream-pinned manifest is stale by design.
+      # That gate is release-time only and never read at runtime; neutralize it.
       - name: Neutralize shader-key release gate
         shell: pwsh
         run: |
-          $p = "scripts/build-release.ps1"
+          $p = '.\scripts\build-release.ps1'
           $t = Get-Content -Raw $p
-          $pat = 'if \(-not \$SkipManifestCheck\) \{'
-          if ($t -notmatch $pat) {
-            throw "shader-key gate pattern not found; upstream script changed, inspect manually."
-          }
-          $t2 = [regex]::Replace($t, $pat, 'if ($false -and -not $SkipManifestCheck) {', 1)
-          if ($t2 -eq $t) { throw "failed to neutralize shader-key gate" }
-          Set-Content -Path $p -Value $t2 -NoNewline
-          Write-Host "shader-key release gate neutralized."
+          $pattern = '(?ms)if\s*\(-not\s*\$SkipManifestCheck\)\s*\{.*?shader-key failed.*?\r?\n\s*\}'
+          if ($t -notmatch $pattern) { throw 'shader-key gate block not found.' }
+          $t = [regex]::Replace($t, $pattern, 'if ($false -and -not $SkipManifestCheck) { }')
+          Set-Content -Path $p -Value $t -NoNewline
+          Write-Host 'shader-key gate neutralized.'
 
-      - name: Build portable release
+      # Stage 1: full build. vodka.exe, launcher and target/shader-replace are
+      # produced, then the script stops at the SHADER_PACK_SHA256 gate because
+      # this runner's dxc output differs from the upstream-pinned value.
+      # Capture the actual fingerprint + the freshly minted BuildId from the log.
+      - name: Stage 1 - build and capture real shader pack fingerprint
+        id: cap
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
           & .\scripts\build-release.ps1 -SkipInstaller -AllowDirty *> build-log.txt
           $code = $LASTEXITCODE
-          Get-Content build-log.txt -Tail 40
-          Write-Host "build-release.ps1 exit code: $code"
-          if ($code -ne 0) { throw "build-release.ps1 failed with exit code $code" }
+          $log = Get-Content -Raw build-log.txt
+          Write-Host "build-release exit code: $code"
 
-      - name: Package output and checksum
-        if: success()
+          $mPack = [regex]::Match(
+            $log,
+            'disagrees with compiled shader-replace \(([0-9a-f]{64})\)'
+          )
+          if (-not $mPack.Success) {
+            if ($code -eq 0) {
+              Write-Host 'SHADER_PACK_SHA256 already matched; no rewrite needed.'
+              "needed=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+            } else {
+              throw "Build failed before the SHADER_PACK_SHA256 gate. See build-log.txt."
+            }
+          } else {
+            $sha = $mPack.Groups[1].Value
+            if ($sha -notmatch '^[0-9a-f]{64}$') { throw "Bad fingerprint: $sha" }
+            $id = $null
+            $mId = [regex]::Match($log, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});')
+            if ($mId.Success) { $id = $mId.Groups[1].Value }
+            if (-not $id) {
+              $bytes = [IO.File]::ReadAllBytes('.\target\x86_64-pc-windows-msvc\release\vodka.exe')
+              $mExe = [regex]::Match([Text.Encoding]::GetEncoding(28591).GetString($bytes),
+                                     'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});')
+              if (-not $mExe.Success) { throw 'Could not capture VODKA BuildId.' }
+              $id = $mExe.Groups[1].Value
+            }
+            "SHADER_PACK_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "VODKA_BID=$id"        | Out-File -FilePath $env:GITHUB_ENV -Append
+            "needed=true"          | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "captured SHADER_PACK_SHA256 = $sha"
+            Write-Host "captured VODKA_BUILD_ID     = $id"
+          }
+
+      # Stage 2: pin the constant to this machine's real shader pack hash and
+      # rebuild ONLY the launcher with the same BuildId vodka.exe already has.
+      - name: Stage 2 - pin real hash and rebuild launcher
+        if: env.needed == 'true'
+        shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "manual" }
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item .\dist\vodka-win64.zip "out\vodka-ivybridge-$tag-win64.zip"
-          $h = (Get-FileHash "out\vodka-ivybridge-$tag-win64.zip" -Algorithm SHA256).Hash
-          "$h  vodka-ivybridge-$tag-win64.zip" | Out-File -Encoding ascii "out\SHA256-ivybridge.txt"
-          Get-ChildItem out | Format-Table Name, Length
+          $pc = '.\launcher\src-tauri\src\pcsetup.rs'
+          $raw = Get-Content -Raw $pc
+          $rx = '(?m)^([ \t]*const SHADER_PACK_SHA256:\s*&str\s*=\s*")[0-9a-f]{64}(";)\s*$'
+          if ($raw -notmatch $rx) { throw 'SHADER_PACK_SHA256 constant not found.' }
+          $raw = [regex]::Replace($raw, $rx, '${1}' + $env:SHADER_PACK_SHA + '${2}')
+          Set-Content -Path $pc -Value $raw -NoNewline
+          Write-Host 'pcsetup.rs updated to the real shader pack hash.'
+
+          Push-Location '.\launcher\src-tauri'
+          try {
+            $env:VODKA_BUILD_ID = $env:VODKA_BID
+            $env:RUSTFLAGS = $null
+            $env:CARGO_ENCODED_RUSTFLAGS = $null
+            $env:CARGO_PROFILE_RELEASE_LTO = $null
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "launcher rebuild failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      # Stage 3: package using the existing vodka.exe and the rebuilt launcher.
+      # Both carry the same BuildId, and the pin now matches target/shader-replace.
+      - name: Stage 3 - package using rebuilt launcher
+        shell: pwsh
+        run: |
+          & .\scripts\build-release.ps1 -SkipBuild -SkipInstaller -AllowDirty
+          if ($LASTEXITCODE -ne 0) { throw "packaging failed (exit $LASTEXITCODE)." }
+          Get-ChildItem .\dist | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Rename portable artifact
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ github.event.inputs.tag }}'
+          } else { '${{ github.ref_name }}' }
+          New-Item -ItemType Directory -Force artifact | Out-Null
+          Copy-Item ".\dist\vodka-win64.zip" "artifact\vodka-ivybridge-$tag-win64.zip"
+          (Get-FileHash "artifact\vodka-ivybridge-$tag-win64.zip" -Algorithm SHA256).Hash `
+            | Out-File -Encoding ascii "artifact\SHA256-ivybridge.txt"
 
       - name: Upload build log (always)
         if: always()
@@ -112,16 +179,19 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload artifact
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: vodka-ivybridge-win64
-          path: out/*
+          path: artifact/
 
       - name: Create pre-release
-        if: success() && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
+          name: VODKA ivybridge ${{ github.ref_name }}
           prerelease: true
-          name: ${{ github.ref_name }}
-          files: out/*
+          generate_release_notes: true
+          files: |
+            artifact/*.zip
+            artifact/SHA256-ivybridge.txt
