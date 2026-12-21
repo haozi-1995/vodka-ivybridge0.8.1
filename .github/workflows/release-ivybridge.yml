@@ -1,0 +1,95 @@
+# 放置位置：仓库根目录 .github/workflows/release-ivybridge.yml
+# 作用：在 GitHub 的 Windows 运行器上编译 vodka-ivybridge（无 AVX2）并发布便携包。
+#
+# 触发方式：
+#   1) 推送 v* 标签（例如 v0.8.1）→ 自动构建并创建预发布
+#   2) Actions 页面手动 Run workflow → 只产出可下载的构建产物，不创建发布
+
+name: Release ivybridge
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build windows ivybridge
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Allow script execution in this session
+        run: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+
+      - name: Set up Rust (uses rust-toolchain.toml)
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Activate pnpm 11.21.0
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.21.0 --activate
+          pnpm --version
+
+      - name: Verify ivybridge patch is present
+        run: |
+          if (-not (Select-String -Path .\scripts\build-release.ps1 -Pattern "target-cpu=ivybridge" -Quiet)) {
+            throw "scripts\build-release.ps1 未包含 target-cpu=ivybridge，补丁可能未套用"
+          }
+          foreach ($f in @(
+            "apps\larp\src\ivy_bridge.rs",
+            "apps\larp\src\ivy_bridge_rewriter.rs",
+            "crates\larp-loader\src\ud2_traps.rs",
+            "IVYBRIDGE.md"
+          )) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "缺少 ivybridge 文件: $f" }
+          }
+          Write-Host "ivybridge 补丁自检通过"
+
+      - name: Check
+        run: .\scripts\check.ps1
+
+      - name: Build portable release
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Package output and checksum
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "manual" }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item .\dist\vodka-win64.zip "out\vodka-ivybridge-$tag-win64.zip"
+          $h = (Get-FileHash "out\vodka-ivybridge-$tag-win64.zip" -Algorithm SHA256).Hash
+          "$h  vodka-ivybridge-$tag-win64.zip" | Out-File -Encoding ascii "out\SHA256-ivybridge.txt"
+          Get-ChildItem out | Format-Table Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-ivybridge-win64
+          path: out/*
+
+      - name: Create pre-release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          name: ${{ github.ref_name }}
+          files: out/*
