@@ -104,11 +104,19 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-ivybridge-
 
-      - name: Setup Node 24 and pnpm 11.21.0
+      - name: Setup Node 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-          pnpm-version: 11.21.0
+
+      - name: Activate pnpm 11.21.0 via corepack
+        shell: pwsh
+        run: |
+          # setup-node has no pnpm-version input; pnpm must be enabled separately.
+          # Node ships corepack, which provides the pnpm shim on PATH.
+          corepack enable
+          corepack prepare pnpm@11.21.0 --activate
+          pnpm -v
 
       - name: Show toolchain and DXC
         shell: pwsh
