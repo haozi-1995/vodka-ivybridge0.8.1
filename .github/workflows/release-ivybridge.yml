@@ -123,12 +123,21 @@ jobs:
         run: |
           node -v
           pnpm -v
-          $dxc = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          Get-ChildItem -LiteralPath $dxc -Directory | Sort-Object Name -Descending |
-            ForEach-Object {
-              $p = Join-Path $_.FullName 'x64\dxc.exe'
-              if (Test-Path $p) { & $p }
-            } | Select-Object -First 1
+          $ErrorActionPreference = 'Continue'
+          $binRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if ($dxc) {
+            Write-Host "Found DXC: $dxc"
+            & $dxc --version
+            Write-Host "dxc --version exit code: $LASTEXITCODE"
+          } else {
+            Write-Warning "dxc.exe not found under Windows Kits; build-release.ps1 provisions its own toolchain if needed."
+          }
+          exit 0
 
       - name: Stage 1 - full build, bypass stale shader-key gate, stop at pack gate
         id: s1
